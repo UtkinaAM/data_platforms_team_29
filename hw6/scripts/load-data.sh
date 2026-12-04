@@ -8,14 +8,14 @@ team_csv=$team_dir/taxi_small.csv
 
 prepare() {
   [[ $(id -un) == team29 ]]
-  if ! command -v psql >/dev/null; then
+  export PGCONNECT_TIMEOUT=10
+  psql=(psql -X -U team29 -d idp -v ON_ERROR_STOP=1 -P pager=off)
+  if ! command -v psql >/dev/null || ! "${psql[@]}" -w -c 'SELECT 1;' >/dev/null 2>&1; then
     set +u
     source /usr/cloudberry-db/cloudberry-env.sh
     set -u
+    psql=(psql -X -h team-05-nn -U team29 -d idp -v ON_ERROR_STOP=1 -P pager=off)
   fi
-  export PGCONNECT_TIMEOUT=10
-  export PGOPTIONS='-c statement_timeout=120000 -c lock_timeout=10000'
-  psql=(psql -X -h team-05-nn -U team29 -d idp -v ON_ERROR_STOP=1 -P pager=off)
   "${psql[@]}" <<'SQL'
 SELECT current_user, current_database(), version();
 SELECT current_user = 'team29' AND current_database() = 'idp'
