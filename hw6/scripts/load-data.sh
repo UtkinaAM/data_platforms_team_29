@@ -74,7 +74,7 @@ with source.open(encoding="utf-8-sig", newline="") as file:
     pickup = choose(columns, {"tpeppickupdatetime", "lpeppickupdatetime", "pickupdatetime", "pickuptimestamp", "pickupdate", "pickupat"}, "даты поездки")
     location = choose(columns, {"pulocationid", "pickuplocationid", "pickupzoneid"}, "района посадки")
     distance = choose(columns, {"tripdistance", "distance"}, "дистанции")
-    amount = choose(columns, {"totalamount", "totalfare", "totalcost"}, "полной стоимости")
+    amount = choose(columns, {"totalamount", "totalfare", "totalcost", "amountcents"}, "полной стоимости")
     zone_id = choose(zones, {"locationid", "zoneid", "id"}, "ID из public.taxi_zones")
     zone_name = choose(zones, {"zone", "zonename", "taxizone", "name"}, "названия из public.taxi_zones")
     positions = {name: columns.index(name) for name in (pickup, location, distance, amount)}
@@ -114,6 +114,7 @@ settings = {
     "location_column": location,
     "distance_column": distance,
     "amount_column": amount,
+    "amount_divisor": "100" if normalized(amount) == "amountcents" else "1",
     "zone_id": zone_id,
     "zone_name": zone_name,
 }
@@ -134,9 +135,7 @@ load_data() {
   cp -- "$source_csv" "$team_csv"
   chmod 644 "$team_csv"
   cmp -- "$source_csv" "$team_csv"
-  gpfdist_host=$(hostname -f)
-  [[ $gpfdist_host =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
-  "${psql[@]}" -v "gpfdist_url=gpfdist://$gpfdist_host:8081/team29/taxi_small.csv" \
+  "${psql[@]}" -v 'gpfdist_url=gpfdist://team-05-en:8081/team29/taxi_small.csv' \
     -f "$work_dir/settings.sql" -f "$script_dir/load.sql"
   rm -f -- "$team_csv"
   [[ ! -e $team_csv && ! -L $team_csv && -r $source_csv ]]

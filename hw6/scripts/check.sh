@@ -48,7 +48,7 @@ ORDER BY trip_date;
 
 WITH expected AS (
     SELECT :"pickup_column"::date AS trip_date, count(*) AS trips,
-           sum(:"amount_column") AS revenue, avg(:"distance_column") AS average_distance
+           sum(:"amount_column") / :amount_divisor AS revenue, avg(:"distance_column") AS average_distance
     FROM team29.team29_taxi
     GROUP BY 1
 ), difference AS (
