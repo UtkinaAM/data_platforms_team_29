@@ -9,3 +9,4 @@
 - [ДЗ3. Hive](hw3/README.md)
 - [ДЗ4. Spark](hw4/README.md)
 - [ДЗ5. Airflow](hw5/README.md)
+- [ДЗ6. Cloudberry](hw6/README.md)
