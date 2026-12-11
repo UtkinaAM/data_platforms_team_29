@@ -4,6 +4,7 @@ import hashlib
 import http.cookiejar
 import json
 import os
+import re
 import sys
 import tempfile
 import urllib.error
@@ -13,7 +14,7 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from queries import CHARTS, DATASETS
+from queries import CHARTS, DATASETS, TABLES
 
 MARKER = "team29-hw7-user29"
 
@@ -48,18 +49,23 @@ class Superset:
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), NoRedirect())
         self.token = os.environ.pop("SUPERSET_ACCESS_TOKEN", "")
+        self.secrets = {self.token} if self.token else set()
         self.csrf = ""
         if not self.token:
             username = os.environ.get("SUPERSET_USERNAME") or input("Пользователь Superset: ")
             password = os.environ.pop("SUPERSET_PASSWORD", None)
             if password is None:
                 password = getpass.getpass("Пароль Superset: ")
+            if password:
+                self.secrets.add(password)
             login = self.request("POST", "security/login", {
                 "username": username, "password": password,
                 "provider": os.environ.get("SUPERSET_AUTH_PROVIDER", "db"), "refresh": False,
             })
             self.token = login["access_token"]
+            self.secrets.add(self.token)
         self.csrf = self.request("GET", "security/csrf_token/")["result"]
+        self.secrets.add(self.csrf)
         self.user_id = int(self.request("GET", "me/")["result"]["id"])
         database_id = os.environ.get("SUPERSET_DATABASE_ID")
         if not database_id:
@@ -68,6 +74,39 @@ class Superset:
             database_id = input("ID существующего подключения Cloudberry idp: ")
         self.database_id = int(database_id)
         require(self.database_id > 0, "Некорректный SUPERSET_DATABASE_ID")
+
+    def error_reason(self, value):
+        fields = ("message", "msg", "error", "errors", "errorMessage")
+
+        def messages(item):
+            if isinstance(item, dict):
+                keys = [key for key in fields if item.get(key)]
+                if keys:
+                    return "; ".join(messages(item[key]) for key in keys)
+                return "; ".join(f"{key}: {messages(detail)}" for key, detail in item.items()
+                                 if not re.search(r"password|passwd|secret|token|authorization|cookie|extra|stacktrace", key, re.I))
+            if isinstance(item, list):
+                return "; ".join(messages(detail) for detail in item)
+            return str(item) if item is not None else ""
+
+        if isinstance(value, dict):
+            parts = [messages(value[key]) for key in fields if value.get(key)]
+            if isinstance(value.get("query"), dict) and value["query"].get("errorMessage"):
+                parts.append(messages(value["query"]["errorMessage"]))
+            reason = "; ".join(parts)
+        else:
+            reason = messages(value)
+        for secret in sorted(self.secrets, key=len, reverse=True):
+            if secret:
+                for variant in (secret, urllib.parse.quote(secret, safe=""),
+                                urllib.parse.quote_plus(secret), json.dumps(secret)[1:-1]):
+                    reason = reason.replace(variant, "[скрыто]")
+        reason = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/]+@", r"\1[скрыто]@", reason)
+        reason = re.sub(r"(?i)\bBearer\s+[^\s,;\"'<>]+", "Bearer [скрыто]", reason)
+        reason = re.sub(r"(?i)([\"']?(?:password|passwd|pwd|secret|(?:access[_-]?|refresh[_-]?|csrf[_-]?)?token|authorization|cookie|api[_-]?key)[\"']?\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\n,;]+)",
+                        r"\1[скрыто]", reason)
+        reason = re.sub(r"[\x00-\x1f\x7f]", " ", reason).strip()
+        return reason[:1200] or "Причина не указана в ответе API"
 
     def request(self, method, path, payload=None, query=None):
         url = f"{self.url}/api/v1/{path}"
@@ -87,9 +126,18 @@ class Superset:
             with self.opener.open(request, timeout=self.timeout) as response:
                 return json.load(response)
         except urllib.error.HTTPError as error:
-            raise RuntimeError(f"Superset: {method} {path}: HTTP {error.code}") from None
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
-            raise RuntimeError(f"Не удалось получить ответ Superset: {method} {path}") from None
+            try:
+                detail = json.loads(error.read(65536))
+            except (ValueError, OSError):
+                detail = error.reason
+            reason = self.error_reason(detail)
+            raise RuntimeError(f"Superset: {method} {path}: HTTP {error.code}: {reason}") from None
+        except urllib.error.URLError as error:
+            raise RuntimeError(f"Superset: {method} {path}: {self.error_reason(str(error.reason))}") from None
+        except TimeoutError:
+            raise RuntimeError(f"Superset: {method} {path}: истекло время ожидания HTTP-ответа") from None
+        except json.JSONDecodeError:
+            raise RuntimeError(f"Superset: {method} {path}: сервер вернул некорректный JSON") from None
 
     def list(self, resource, filters=None):
         page = 0
@@ -119,8 +167,9 @@ class Superset:
             "json": True, "queryLimit": 1001, "client_id": uuid.uuid4().hex[:10],
         })
         require(result.get("status") == "success" and isinstance(result.get("data"), list),
-                "SQL Lab не вернул успешно выполненный запрос")
-        require(not result.get("query", {}).get("errorMessage"), "Ошибка SQL Lab")
+                "Ошибка SQL Lab: " + self.error_reason(result))
+        require(not result.get("query", {}).get("errorMessage"),
+                "Ошибка SQL Lab: " + self.error_reason(result))
         return result["data"]
 
 
@@ -148,6 +197,47 @@ WHERE (table_schema = 'team29' AND table_name IN ('team29_taxi', 'team29_daily')
 def ownership(api, item, name):
     require({int(owner["id"]) for owner in item.get("owners", [])} == {api.user_id},
             f"Другой владелец объекта {name}; изменения остановлены")
+
+
+def table_report(api):
+    segment_ids = [int(row["segment_id"]) for row in api.sql("""SELECT content AS segment_id
+FROM pg_catalog.gp_segment_configuration WHERE role = 'p' AND content >= 0 ORDER BY content""")]
+    require(segment_ids, "Не найдены сегменты Cloudberry")
+    sizes = api.sql("""SELECT s.sotdschemaname AS schema_name, s.sotdtablename AS table_name,
+       s.sotdsize + s.sotdtoastsize + s.sotdadditionalsize AS bytes,
+       pg_size_pretty(s.sotdsize + s.sotdtoastsize + s.sotdadditionalsize) AS size,
+       p.policytype, p.numsegments
+FROM gp_toolkit.gp_size_of_table_disk AS s
+JOIN pg_catalog.gp_distribution_policy AS p ON p.localoid = s.sotdoid
+WHERE (s.sotdschemaname = 'team29' AND s.sotdtablename IN ('team29_taxi', 'team29_daily'))
+   OR (s.sotdschemaname = 'public' AND s.sotdtablename = 'taxi_zones')""")
+    total_bytes = 0
+    for schema, table in TABLES:
+        name = f"{schema}.{table}"
+        metadata = [row for row in sizes if row["schema_name"] == schema and row["table_name"] == table]
+        require(len(metadata) == 1, f"Не получены размер и политика распределения {name}")
+        metadata = metadata[0]
+        rows = int(api.sql(f"SELECT count(*) AS rows FROM {name}")[0]["rows"])
+        require(metadata["policytype"] in {"p", "r"}, f"Неизвестная политика распределения {name}")
+        if metadata["policytype"] == "r":
+            require(int(metadata["numsegments"]) == len(segment_ids), f"Неожиданное число реплик {name}")
+            distribution = [{"segment_id": segment_id, "rows": rows} for segment_id in segment_ids]
+            basis = "replicated_policy: полная копия на каждом сегменте"
+        else:
+            counts = api.sql(f"""SELECT gp_segment_id AS segment_id, count(*) AS rows
+FROM {name} GROUP BY gp_segment_id ORDER BY gp_segment_id""")
+            counts = {int(row["segment_id"]): int(row["rows"]) for row in counts}
+            require(set(counts) <= set(segment_ids) and all(count >= 0 for count in counts.values())
+                    and sum(counts.values()) == rows,
+                    f"Количество строк по сегментам не совпало с COUNT(*) для {name}")
+            distribution = [{"segment_id": segment_id, "rows": counts.get(segment_id, 0)} for segment_id in segment_ids]
+            basis = "gp_segment_id"
+        size_bytes = int(metadata["bytes"])
+        require(rows >= 0 and size_bytes >= 0, f"Некорректная статистика {name}")
+        total_bytes += size_bytes
+        emit({"table": name, "rows": rows, "distribution": distribution,
+              "distribution_basis": basis, "bytes": size_bytes, "size": metadata["size"]})
+    emit({"cloudberry_tables": len(TABLES), "total_bytes": total_bytes})
 
 
 def discover(api):
@@ -321,6 +411,7 @@ def compare(actual, expected, spec):
 
 
 def check(api):
+    table_report(api)
     dashboard, datasets, charts = discover(api)
     require(dashboard and all(datasets.values()) and all(charts.values()), "Не все объекты ДЗ7 созданы")
     require(dashboard.get("published") and dashboard["dashboard_title"] == "user29",
@@ -360,7 +451,8 @@ def check(api):
         results = response.get("result", [])
         require(len(results) == 1 and results[0].get("status", "success") == "success"
                 and not results[0].get("error") and isinstance(results[0].get("data"), list),
-                f"Не получены данные графика {spec['title']}")
+                f"Не получены данные графика {spec['title']}: "
+                + api.error_reason(results[0] if len(results) == 1 else response))
         actual = results[0]["data"]
         expected = api.sql(spec["sql"])
         compare(actual, expected, spec)

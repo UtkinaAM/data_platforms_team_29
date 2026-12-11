@@ -1,3 +1,5 @@
+TABLES = [("team29", "team29_taxi"), ("team29", "team29_daily"), ("public", "taxi_zones")]
+
 DATASETS = {
     "taxi": """SELECT extract(hour FROM pickup_at)::integer AS pickup_hour,
        amount_cents::numeric / 100 AS revenue,
