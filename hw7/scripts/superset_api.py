@@ -1,5 +1,4 @@
 import fcntl
-import getpass
 import hashlib
 import http.cookiejar
 import json
@@ -38,44 +37,44 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Superset:
-    def __init__(self):
-        self.url = (os.environ.get("SUPERSET_URL") or input("Адрес Superset: ")).rstrip("/")
-        parsed = urllib.parse.urlsplit(self.url)
-        require(parsed.scheme in {"http", "https"} and parsed.hostname
-                and not parsed.username and not parsed.password and not parsed.query
-                and not parsed.fragment, "Некорректный SUPERSET_URL")
+    def __init__(self, create_database=False):
+        from local_superset import HOME, own_process, settings
+
+        state = settings()
+        require(own_process(state), "Свой Superset не запущен: выполните run.sh")
+        self.url = f"http://127.0.0.1:{state['port']}"
         self.timeout = int(os.environ.get("SUPERSET_HTTP_TIMEOUT", "600"))
         require(self.timeout > 0, "SUPERSET_HTTP_TIMEOUT должен быть положительным")
         self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), NoRedirect())
-        self.token = os.environ.pop("SUPERSET_ACCESS_TOKEN", "")
-        self.secrets = {self.token} if self.token else set()
+        self.token = ""
         self.csrf = ""
-        if not self.token:
-            username = os.environ.get("SUPERSET_USERNAME") or input("Пользователь Superset: ")
-            password = os.environ.pop("SUPERSET_PASSWORD", None)
-            if password is None:
-                password = getpass.getpass("Пароль Superset: ")
-            if password:
-                self.secrets.add(password)
-            login = self.request("POST", "security/login", {
-                "username": username, "password": password,
-                "provider": os.environ.get("SUPERSET_AUTH_PROVIDER", "db"), "refresh": False,
-            })
-            self.token = login["access_token"]
-            self.secrets.add(self.token)
+        password = (HOME / "user29.password").read_text().strip()
+        uri = json.loads((HOME / "connection.json").read_text())["sqlalchemy_uri"]
+        self.secrets = {password, uri, os.environ.get("PGPASSWORD", "")}
+        login = self.request("POST", "security/login", {
+            "username": "user29", "password": password, "provider": "db", "refresh": False,
+        })
+        self.token = login["access_token"]
+        self.secrets.add(self.token)
         self.csrf = self.request("GET", "security/csrf_token/")["result"]
         self.secrets.add(self.csrf)
         self.user_id = int(self.request("GET", "me/")["result"]["id"])
-        database_id = os.environ.get("SUPERSET_DATABASE_ID")
-        if not database_id:
-            for database in self.list("database"):
-                emit({"database_id": database["id"], "database_name": database["database_name"]})
-            database_id = input("ID существующего подключения Cloudberry idp: ")
-        self.database_id = int(database_id)
-        require(self.database_id > 0, "Некорректный SUPERSET_DATABASE_ID")
+        databases = self.list("database", [{"col": "database_name", "opr": "eq", "value": "user29_hw7_cloudberry"}])
+        require(len(databases) <= 1, "Найдено несколько подключений ДЗ7")
+        if databases:
+            self.database_id = databases[0]["id"]
+        else:
+            require(create_database, "Подключение Cloudberry еще не создано: выполните run.sh")
+            result = self.request("POST", "database/", {
+                "database_name": "user29_hw7_cloudberry", "sqlalchemy_uri": uri,
+                "expose_in_sqllab": True, "allow_run_async": False,
+                "allow_dml": False, "allow_ctas": False, "allow_cvas": False,
+            })
+            self.database_id = result["id"]
 
-    def error_reason(self, value):
+    def error_reason(self, value, limit=1200):
         fields = ("message", "msg", "error", "errors", "errorMessage")
 
         def messages(item):
@@ -106,7 +105,8 @@ class Superset:
         reason = re.sub(r"(?i)([\"']?(?:password|passwd|pwd|secret|(?:access[_-]?|refresh[_-]?|csrf[_-]?)?token|authorization|cookie|api[_-]?key)[\"']?\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\n,;]+)",
                         r"\1[скрыто]", reason)
         reason = re.sub(r"[\x00-\x1f\x7f]", " ", reason).strip()
-        return reason[:1200] or "Причина не указана в ответе API"
+        reason = reason or "Причина не указана в ответе API"
+        return reason if limit is None else reason[:limit]
 
     def request(self, method, path, payload=None, query=None):
         url = f"{self.url}/api/v1/{path}"
@@ -164,7 +164,7 @@ class Superset:
         result = self.request("POST", "sqllab/execute/", {
             "database_id": self.database_id, "schema": "team29", "sql": sql,
             "runAsync": False, "select_as_cta": False, "expand_data": True,
-            "json": True, "queryLimit": 1001, "client_id": uuid.uuid4().hex[:10],
+            "queryLimit": 1001, "client_id": uuid.uuid4().hex[:10],
         })
         require(result.get("status") == "success" and isinstance(result.get("data"), list),
                 "Ошибка SQL Lab: " + self.error_reason(result))
@@ -464,7 +464,7 @@ def check(api):
 
 def main():
     require(len(sys.argv) == 2 and sys.argv[1] in {"run", "check"}, "Укажите run или check")
-    api = Superset()
+    api = Superset(create_database=sys.argv[1] == "run")
     lock_key = hashlib.sha256(api.url.encode()).hexdigest()[:16]
     lock_path = Path(tempfile.gettempdir()) / f"hw7-user29-{lock_key}.lock"
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
