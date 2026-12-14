@@ -48,7 +48,7 @@ from importlib.metadata import PackageNotFoundError, version
 
 packages = {"apache-superset": "6.1.0", "apache-superset-core": "0.1.0",
             "psycopg2-binary": "2.9.9", "gunicorn": "23.0.0", "numpy": "1.26.4", "rich": "13.9.4",
-            "Flask": "2.3.3", "Flask-AppBuilder": "5.0.2", "Flask-Caching": "2.3.1",
+            "Flask": "2.3.3", "Flask-SQLAlchemy": "2.5.1", "Flask-AppBuilder": "5.0.2", "Flask-Caching": "2.3.1",
             "cachetools": "6.2.1"}
 try:
     raise SystemExit(any(version(name) != expected for name, expected in packages.items()))
@@ -59,7 +59,7 @@ then
   "$venv/bin/python" -m pip install --disable-pip-version-check \
     'apache-superset==6.1.0' 'apache-superset-core==0.1.0' \
     'psycopg2-binary==2.9.9' 'gunicorn==23.0.0' 'numpy==1.26.4' 'rich==13.9.4' \
-    'Flask==2.3.3' 'Flask-AppBuilder==5.0.2' 'Flask-Caching==2.3.1' 'cachetools==6.2.1'
+    'Flask==2.3.3' 'Flask-SQLAlchemy==2.5.1' 'Flask-AppBuilder==5.0.2' 'Flask-Caching==2.3.1' 'cachetools==6.2.1'
 fi
 "$venv/bin/python" "$script_dir/local_superset.py" setup
 "$venv/bin/python" "$script_dir/superset_api.py" run

@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import secrets
 import signal
@@ -34,6 +35,38 @@ def redacted(message):
                 value = json.loads(value)["sqlalchemy_uri"]
             api.secrets.add(value)
     return api.error_reason(message, limit=None)[-2400:]
+
+
+class SecretFilter(logging.Filter):
+    def filter(self, record):
+        message = record.getMessage()
+        if record.exc_info:
+            message += "\n" + logging.Formatter().formatException(record.exc_info)
+        record.msg = redacted(message)
+        record.args = ()
+        record.exc_info = None
+        record.exc_text = None
+        return True
+
+
+def gunicorn_logger(config):
+    from gunicorn.glogging import Logger
+
+    logger = Logger(config)
+    for handler in logger.error_log.handlers:
+        handler.addFilter(SecretFilter())
+    root = logging.getLogger()
+    root.handlers = list(logger.error_log.handlers)
+    root.setLevel(logger.loglevel)
+    return logger
+
+
+def startup_error(message, offset):
+    path = HOME / "gunicorn-error.log"
+    with path.open() as file:
+        file.seek(offset)
+        detail = file.read()
+    return RuntimeError(f"{message}. Лог: {path}. {redacted(detail) if detail.strip() else 'В логе нет сообщений'}")
 
 
 def private_file(name, value):
@@ -137,6 +170,12 @@ def admin():
 
 
 def start():
+    log_path = HOME / "gunicorn-error.log"
+    log_path.touch(mode=0o600, exist_ok=True)
+    log_path.chmod(0o600)
+    log_offset = log_path.stat().st_size
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(SCRIPT_DIR)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -146,24 +185,29 @@ def start():
             str(HOME / "venv/bin/gunicorn"), "--bind", f"fd://{listener.fileno()}",
             "--workers", "1", "--threads", "2", "--worker-class", "gthread", "--timeout", "600",
             "--graceful-timeout", "20",
-            "--access-logfile", "/dev/null", "--error-logfile", "/dev/null", "superset.app:create_app()",
+            "--access-logfile", "/dev/null", "--error-logfile", str(log_path),
+            "--logger-class", "local_superset.gunicorn_logger", "superset.app:create_app()",
         ], cwd=HOME, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True, pass_fds=(listener.fileno(),))
-        state = {"pid": process.pid, "start_time": process_stamp(process.pid), "port": port}
+            start_new_session=True, pass_fds=(listener.fileno(),), env=environment)
+        try:
+            state = {"pid": process.pid, "start_time": process_stamp(process.pid), "port": port}
+        except OSError:
+            raise startup_error("Gunicorn завершился при запуске", log_offset) from None
         private_file("instance.json", json.dumps(state))
         private_file("port", str(port))
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(90):
-        require(process.poll() is None, "Свой Superset завершился при запуске")
+        if process.poll() is not None:
+            raise startup_error("Свой Superset завершился при запуске", log_offset)
         try:
             with opener.open(f"http://127.0.0.1:{port}/health", timeout=3) as response:
                 if response.status == 200 and response.read().strip() == b"OK":
                     return
-        except (urllib.error.URLError, TimeoutError):
+        except OSError:
             pass
         time.sleep(1)
     stop()
-    raise RuntimeError("Свой Superset не ответил на /health")
+    raise startup_error("Свой Superset не ответил на /health", log_offset)
 
 
 def setup():
