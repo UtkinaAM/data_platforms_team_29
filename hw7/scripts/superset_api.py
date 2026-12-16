@@ -1,5 +1,6 @@
 import fcntl
 import hashlib
+import http.client
 import http.cookiejar
 import json
 import os
@@ -133,10 +134,23 @@ class Superset:
                 detail = error.reason
             reason = self.error_reason(detail)
             raise RuntimeError(f"Superset: {method} {path}: HTTP {error.code}: {reason}") from None
-        except urllib.error.URLError as error:
-            raise RuntimeError(f"Superset: {method} {path}: {self.error_reason(str(error.reason))}") from None
         except TimeoutError:
             raise RuntimeError(f"Superset: {method} {path}: истекло время ожидания HTTP-ответа") from None
+        except (OSError, http.client.HTTPException) as error:
+            from local_superset import HOME, redacted
+
+            log_path = HOME / "gunicorn-error.log"
+            try:
+                with log_path.open("rb") as file:
+                    file.seek(0, os.SEEK_END)
+                    file.seek(max(0, file.tell() - 16384))
+                    detail = file.read().decode("utf-8", errors="replace")
+                detail = self.error_reason(redacted(detail), limit=None) if detail.strip() else "Лог пуст"
+            except OSError:
+                detail = "Лог недоступен"
+            reason = self.error_reason(str(getattr(error, "reason", error)))
+            raise RuntimeError(f"Superset: {method} {path}: {reason}\n"
+                               f"Последние записи Gunicorn ({log_path}): {detail}") from None
         except json.JSONDecodeError:
             raise RuntimeError(f"Superset: {method} {path}: сервер вернул некорректный JSON") from None
 
