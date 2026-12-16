@@ -52,6 +52,7 @@ class Superset:
         self.csrf = ""
         password = (HOME / "user29.password").read_text().strip()
         uri = json.loads((HOME / "connection.json").read_text())["sqlalchemy_uri"]
+        self.sqlalchemy_uri = uri
         self.secrets = {password, uri, os.environ.get("PGPASSWORD", "")}
         login = self.request("POST", "security/login", {
             "username": "user29", "password": password, "provider": "db", "refresh": False,
@@ -174,11 +175,23 @@ class Superset:
 
 
 def source_check(api):
-    identity = api.sql("SELECT current_user AS db_user, current_database() AS database, version() AS version")
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.exc import SQLAlchemyError
+
+    engine = create_engine(api.sqlalchemy_uri, hide_parameters=True)
+    try:
+        with engine.connect() as connection:
+            identity = connection.execute(text(
+                "SELECT current_user AS db_user, current_database() AS database, version() AS version"
+            )).mappings().all()
+    except SQLAlchemyError as error:
+        raise RuntimeError("Cloudberry: " + api.error_reason(str(error))) from None
+    finally:
+        engine.dispose()
     require(len(identity) == 1 and identity[0]["database"] == "idp"
             and "cloudberry" in identity[0]["version"].lower(),
             "Выбрано другое подключение: требуется Apache Cloudberry, база idp")
-    emit(identity[0])
+    emit(dict(identity[0]))
     required = {
         ("team29", "team29_taxi"): {"pickup_at", "pickup_zone_id", "amount_cents", "trip_distance"},
         ("team29", "team29_daily"): {"trip_date", "trips", "revenue", "average_distance"},
