@@ -7,10 +7,10 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -137,19 +137,25 @@ class Superset:
         except TimeoutError:
             raise RuntimeError(f"Superset: {method} {path}: истекло время ожидания HTTP-ответа") from None
         except (OSError, http.client.HTTPException) as error:
-            from local_superset import HOME, redacted
+            from local_superset import HOME, own_process, redacted, settings
 
+            time.sleep(1)
+            try:
+                process = "работает" if own_process(settings()) else "завершился"
+            except (OSError, ValueError, KeyError, RuntimeError):
+                process = "состояние недоступно"
             log_path = HOME / "gunicorn-error.log"
             try:
                 with log_path.open("rb") as file:
                     file.seek(0, os.SEEK_END)
                     file.seek(max(0, file.tell() - 16384))
                     detail = file.read().decode("utf-8", errors="replace")
-                detail = self.error_reason(redacted(detail), limit=None) if detail.strip() else "Лог пуст"
+                detail = self.error_reason(redacted(detail, limit=None), limit=None) if detail.strip() else "Лог пуст"
             except OSError:
                 detail = "Лог недоступен"
             reason = self.error_reason(str(getattr(error, "reason", error)))
             raise RuntimeError(f"Superset: {method} {path}: {reason}\n"
+                               f"Процесс Gunicorn: {process}.\n"
                                f"Последние записи Gunicorn ({log_path}): {detail}") from None
         except json.JSONDecodeError:
             raise RuntimeError(f"Superset: {method} {path}: сервер вернул некорректный JSON") from None
@@ -176,36 +182,27 @@ class Superset:
         return None
 
     def sql(self, sql):
-        result = self.request("POST", "sqllab/execute/", {
-            "database_id": self.database_id, "schema": "team29", "sql": sql,
-            "runAsync": False, "select_as_cta": False, "expand_data": True,
-            "queryLimit": 1001, "client_id": uuid.uuid4().hex[:10],
-        })
-        require(result.get("status") == "success" and isinstance(result.get("data"), list),
-                "Ошибка SQL Lab: " + self.error_reason(result))
-        require(not result.get("query", {}).get("errorMessage"),
-                "Ошибка SQL Lab: " + self.error_reason(result))
-        return result["data"]
+        from sqlalchemy import create_engine, text
+        from sqlalchemy.exc import SQLAlchemyError
+
+        engine = create_engine(self.sqlalchemy_uri, hide_parameters=True)
+        try:
+            with engine.connect() as connection:
+                connection = connection.execution_options(postgresql_readonly=True)
+                with connection.begin():
+                    return [dict(row) for row in connection.execute(text(sql)).mappings()]
+        except SQLAlchemyError as error:
+            raise RuntimeError("Cloudberry: " + self.error_reason(str(error))) from None
+        finally:
+            engine.dispose()
 
 
 def source_check(api):
-    from sqlalchemy import create_engine, text
-    from sqlalchemy.exc import SQLAlchemyError
-
-    engine = create_engine(api.sqlalchemy_uri, hide_parameters=True)
-    try:
-        with engine.connect() as connection:
-            identity = connection.execute(text(
-                "SELECT current_user AS db_user, current_database() AS database, version() AS version"
-            )).mappings().all()
-    except SQLAlchemyError as error:
-        raise RuntimeError("Cloudberry: " + api.error_reason(str(error))) from None
-    finally:
-        engine.dispose()
+    identity = api.sql("SELECT current_user AS db_user, current_database() AS database, version() AS version")
     require(len(identity) == 1 and identity[0]["database"] == "idp"
             and "cloudberry" in identity[0]["version"].lower(),
             "Выбрано другое подключение: требуется Apache Cloudberry, база idp")
-    emit(dict(identity[0]))
+    emit(identity[0])
     required = {
         ("team29", "team29_taxi"): {"pickup_at", "pickup_zone_id", "amount_cents", "trip_distance"},
         ("team29", "team29_daily"): {"trip_date", "trips", "revenue", "average_distance"},

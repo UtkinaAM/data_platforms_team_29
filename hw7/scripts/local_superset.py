@@ -24,7 +24,7 @@ def settings():
     return state
 
 
-def redacted(message):
+def redacted(message, limit=2400):
     api = Superset.__new__(Superset)
     api.secrets = {os.environ.get("PGPASSWORD", "")}
     for name in ("secret.key", "user29.password", "connection.json"):
@@ -34,7 +34,8 @@ def redacted(message):
             if name == "connection.json":
                 value = json.loads(value)["sqlalchemy_uri"]
             api.secrets.add(value)
-    return api.error_reason(message, limit=None)[-2400:]
+    reason = api.error_reason(message, limit=None)
+    return reason if limit is None else reason[-limit:]
 
 
 class SecretFilter(logging.Filter):
@@ -42,7 +43,7 @@ class SecretFilter(logging.Filter):
         message = record.getMessage()
         if record.exc_info:
             message += "\n" + logging.Formatter().formatException(record.exc_info)
-        record.msg = redacted(message)
+        record.msg = redacted(message, limit=None)
         record.args = ()
         record.exc_info = None
         record.exc_text = None
@@ -127,6 +128,7 @@ def cloudberry_connection():
             last_error = redacted(str(error))
             continue
         try:
+            connection.set_session(readonly=True)
             with connection.cursor() as cursor:
                 cursor.execute("SELECT current_user, current_database(), version()")
                 user, database, version = cursor.fetchone()
