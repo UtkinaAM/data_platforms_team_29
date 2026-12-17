@@ -10,3 +10,4 @@
 - [ДЗ4. Spark](hw4/README.md)
 - [ДЗ5. Airflow](hw5/README.md)
 - [ДЗ6. Cloudberry](hw6/README.md)
+- [ДЗ7. Superset](hw7/README.md)

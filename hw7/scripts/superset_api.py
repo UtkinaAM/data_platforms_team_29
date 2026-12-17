@@ -1,5 +1,4 @@
 import fcntl
-import getpass
 import hashlib
 import http.client
 import http.cookiejar
@@ -8,18 +7,16 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
-import warnings
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from queries import CHARTS, DATASETS, TABLES
 
 MARKER = "team29-hw7-user29"
-DASHBOARD = "team29_user29"
 
 
 def require(condition, message):
@@ -40,24 +37,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise RuntimeError("API перенаправляет запрос. Укажите конечный SUPERSET_URL.")
 
 
-class APIError(RuntimeError):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
-
-
-def dataset_uuid(key):
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{MARKER}/team29_hw7_{key}"))
-
-
 class Superset:
-    def __init__(self):
-        from local_superset import HOME, cloudberry_connection
+    def __init__(self, create_database=False):
+        from local_superset import HOME, own_process, settings
 
-        self.url = os.environ.get("SUPERSET_URL", "http://127.0.0.1:8088").rstrip("/")
-        url = urllib.parse.urlsplit(self.url)
-        require(url.scheme in {"http", "https"} and url.hostname and not url.username
-                and not url.password and not url.query and not url.fragment, "Некорректный SUPERSET_URL")
+        state = settings()
+        require(own_process(state), "Свой Superset не запущен: выполните run.sh")
+        self.url = f"http://127.0.0.1:{state['port']}"
         self.timeout = int(os.environ.get("SUPERSET_HTTP_TIMEOUT", "600"))
         require(self.timeout > 0, "SUPERSET_HTTP_TIMEOUT должен быть положительным")
         self.opener = urllib.request.build_opener(
@@ -65,47 +51,30 @@ class Superset:
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), NoRedirect())
         self.token = ""
         self.csrf = ""
-        if not (HOME / "connection.json").is_file():
-            require(not HOME.is_symlink(), "Каталог подключения не должен быть ссылкой")
-            HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
-            HOME.chmod(0o700)
-            cloudberry_connection()
+        password = (HOME / "user29.password").read_text().strip()
         uri = json.loads((HOME / "connection.json").read_text())["sqlalchemy_uri"]
         self.sqlalchemy_uri = uri
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", getpass.GetPassWarning)
-                password = getpass.getpass("Пароль student в общем Superset: ")
-        except (getpass.GetPassWarning, EOFError):
-            raise RuntimeError("Для ввода пароля нужен терминал: используйте ssh -t") from None
-        require(password, "Пустой пароль Superset")
         self.secrets = {password, uri, os.environ.get("PGPASSWORD", "")}
         login = self.request("POST", "security/login", {
-            "username": "student", "password": password, "provider": "db", "refresh": False,
+            "username": "user29", "password": password, "provider": "db", "refresh": False,
         })
         self.token = login["access_token"]
         self.secrets.add(self.token)
         self.csrf = self.request("GET", "security/csrf_token/")["result"]
         self.secrets.add(self.csrf)
         self.user_id = int(self.request("GET", "me/")["result"]["id"])
-        self.database_id = self.database()
-
-    def database(self):
-        databases = sorted(self.list("database"), key=lambda row: (
-            row["database_name"].lower() != "idp", row["id"]))
-        for database in databases:
-            if database.get("backend") not in {"postgresql", "greenplum", "cloudberry"}:
-                continue
-            try:
-                result = self.request("GET", f"database/{database['id']}/tables/", query={"schema_name": "team29"})
-            except APIError as error:
-                if error.status in {403, 404}:
-                    continue
-                raise
-            if {"team29_taxi", "team29_daily"} <= {row["value"] for row in result["result"]}:
-                emit({"superset_database": database["database_name"], "database_id": database["id"]})
-                return database["id"]
-        raise RuntimeError("Не найдено доступное подключение Cloudberry с таблицами team29_taxi и team29_daily")
+        databases = self.list("database", [{"col": "database_name", "opr": "eq", "value": "user29_hw7_cloudberry"}])
+        require(len(databases) <= 1, "Найдено несколько подключений ДЗ7")
+        if databases:
+            self.database_id = databases[0]["id"]
+        else:
+            require(create_database, "Подключение Cloudberry еще не создано: выполните run.sh")
+            result = self.request("POST", "database/", {
+                "database_name": "user29_hw7_cloudberry", "sqlalchemy_uri": uri,
+                "expose_in_sqllab": True, "allow_run_async": False,
+                "allow_dml": False, "allow_ctas": False, "allow_cvas": False,
+            })
+            self.database_id = result["id"]
 
     def error_reason(self, value, limit=1200):
         fields = ("message", "msg", "error", "errors", "errorMessage")
@@ -164,13 +133,30 @@ class Superset:
             except (ValueError, OSError):
                 detail = error.reason
             reason = self.error_reason(detail)
-            raise APIError(error.code, f"Superset: {method} {path}: HTTP {error.code}: {reason}") from None
+            raise RuntimeError(f"Superset: {method} {path}: HTTP {error.code}: {reason}") from None
         except TimeoutError:
             raise RuntimeError(f"Superset: {method} {path}: истекло время ожидания HTTP-ответа") from None
         except (OSError, http.client.HTTPException) as error:
+            from local_superset import HOME, own_process, redacted, settings
+
+            time.sleep(1)
+            try:
+                process = "работает" if own_process(settings()) else "завершился"
+            except (OSError, ValueError, KeyError, RuntimeError):
+                process = "состояние недоступно"
+            log_path = HOME / "gunicorn-error.log"
+            try:
+                with log_path.open("rb") as file:
+                    file.seek(0, os.SEEK_END)
+                    file.seek(max(0, file.tell() - 16384))
+                    detail = file.read().decode("utf-8", errors="replace")
+                detail = self.error_reason(redacted(detail, limit=None), limit=None) if detail.strip() else "Лог пуст"
+            except OSError:
+                detail = "Лог недоступен"
             reason = self.error_reason(str(getattr(error, "reason", error)))
             raise RuntimeError(f"Superset: {method} {path}: {reason}\n"
-                               f"Недоступен общий Superset {self.url}; журнал сервиса доступен администратору") from None
+                               f"Процесс Gunicorn: {process}.\n"
+                               f"Последние записи Gunicorn ({log_path}): {detail}") from None
         except json.JSONDecodeError:
             raise RuntimeError(f"Superset: {method} {path}: сервер вернул некорректный JSON") from None
 
@@ -192,8 +178,7 @@ class Superset:
         matches = self.list(resource, [{"col": field, "opr": "eq", "value": value}])
         require(len(matches) <= 1, f"Найдено несколько объектов {resource}: {value}")
         if matches:
-            result = self.request("GET", f"{resource}/{matches[0]['id']}")["result"]
-            return {**matches[0], **result}
+            return self.request("GET", f"{resource}/{matches[0]['id']}")["result"]
         return None
 
     def sql(self, sql):
@@ -280,30 +265,29 @@ FROM {name} GROUP BY gp_segment_id ORDER BY gp_segment_id""")
 
 
 def discover(api):
-    dashboard = api.find("dashboard", "slug", DASHBOARD)
-    title_match = api.find("dashboard", "dashboard_title", DASHBOARD)
+    dashboard = api.find("dashboard", "slug", "user29")
+    title_match = api.find("dashboard", "dashboard_title", "user29")
     require(not title_match or dashboard and title_match["id"] == dashboard["id"],
-            f"Дашборд {DASHBOARD} уже существует с другим адресом")
+            "Дашборд user29 уже существует с другим адресом")
     chart_ids = set()
     if dashboard:
-        ownership(api, dashboard, DASHBOARD)
+        ownership(api, dashboard, "user29")
         require(unpack(dashboard.get("json_metadata") or "{}").get("color_namespace") == MARKER,
-                f"Дашборд {DASHBOARD} создан не этим скриптом")
+                "Дашборд user29 создан не этим скриптом")
         chart_ids = {row["id"] for row in api.request("GET", f"dashboard/{dashboard['id']}/charts")["result"]}
     datasets = {}
     for key, sql in DATASETS.items():
-        name = f"team29_hw7_{key}"
+        name = f"user29_hw7_{key}"
         dataset = api.find("dataset", "table_name", name)
         if dataset:
             ownership(api, dataset, name)
-            require(dataset.get("uuid") == dataset_uuid(key), f"Датасет {name} создан не этим скриптом")
             require(dataset["database"]["id"] == api.database_id and dataset.get("schema") == "team29"
                     and dataset.get("sql", "").strip() == sql.strip(),
                     f"Датасет {name} имеет другое определение")
         datasets[key] = dataset
     charts = {}
     for spec in CHARTS:
-        name = "team29: " + spec["title"]
+        name = "user29: " + spec["title"]
         chart = api.find("chart", "slice_name", name)
         if chart:
             ownership(api, chart, name)
@@ -313,7 +297,7 @@ def discover(api):
                     f"График {name} используется на другом дашборде")
         charts[spec["key"]] = chart
     require(chart_ids <= {chart["id"] for chart in charts.values() if chart},
-            f"На дашборде {DASHBOARD} есть посторонние графики")
+            "На дашборде user29 есть посторонние графики")
     return dashboard, datasets, charts
 
 
@@ -367,7 +351,7 @@ def chart_definition(spec, dataset_id, chart_id=None):
         form["slice_id"] = chart_id
     context = {"datasource": {"id": dataset_id, "type": "table"}, "queries": [query],
                "form_data": form, "result_format": "json", "result_type": "full"}
-    return {"slice_name": "team29: " + spec["title"], "description": MARKER,
+    return {"slice_name": "user29: " + spec["title"], "description": MARKER,
             "viz_type": form["viz_type"], "datasource_id": dataset_id, "datasource_type": "table",
             "params": json.dumps(form, ensure_ascii=False), "query_context": json.dumps(context, ensure_ascii=False)}
 
@@ -377,7 +361,7 @@ def layout(charts):
         "DASHBOARD_VERSION_KEY": "v2",
         "ROOT_ID": {"id": "ROOT_ID", "type": "ROOT", "children": ["GRID_ID"]},
         "GRID_ID": {"id": "GRID_ID", "type": "GRID", "children": []},
-        "HEADER_ID": {"id": "HEADER_ID", "type": "HEADER", "meta": {"text": DASHBOARD}},
+        "HEADER_ID": {"id": "HEADER_ID", "type": "HEADER", "meta": {"text": "user29"}},
     }
     for number, (keys, width, height) in enumerate([
         (["trips", "revenue", "distance"], 4, 24),
@@ -404,15 +388,15 @@ def layout(charts):
 def create(api, dashboard, datasets, charts):
     if not dashboard:
         result = api.request("POST", "dashboard/", {
-            "dashboard_title": DASHBOARD, "slug": DASHBOARD, "owners": [api.user_id],
+            "dashboard_title": "user29", "slug": "user29", "owners": [api.user_id],
             "published": False, "json_metadata": json.dumps({"color_namespace": MARKER}),
         })
         dashboard = {"id": result["id"]}
     for key, sql in DATASETS.items():
         if not datasets[key]:
             result = api.request("POST", "dataset/", {
-                "database": api.database_id, "schema": "team29", "table_name": f"team29_hw7_{key}",
-                "sql": sql, "owners": [api.user_id], "uuid": dataset_uuid(key),
+                "database": api.database_id, "schema": "team29", "table_name": f"user29_hw7_{key}",
+                "sql": sql, "owners": [api.user_id],
             })
             datasets[key] = {"id": result["id"]}
     for spec in CHARTS:
@@ -425,7 +409,7 @@ def create(api, dashboard, datasets, charts):
             result = api.request("POST", "chart/", payload)
             charts[spec["key"]] = {"id": result["id"], "slice_name": payload["slice_name"]}
     api.request("PUT", f"dashboard/{dashboard['id']}", {
-        "dashboard_title": DASHBOARD, "position_json": json.dumps(layout(charts), ensure_ascii=False),
+        "dashboard_title": "user29", "position_json": json.dumps(layout(charts), ensure_ascii=False),
         "published": True,
         "json_metadata": json.dumps({"color_namespace": MARKER, "color_scheme": "supersetColors",
                                      "refresh_frequency": 0, "native_filter_configuration": []}),
@@ -454,8 +438,8 @@ def check(api):
     table_report(api)
     dashboard, datasets, charts = discover(api)
     require(dashboard and all(datasets.values()) and all(charts.values()), "Не все объекты ДЗ7 созданы")
-    require(dashboard.get("published") and dashboard["dashboard_title"] == DASHBOARD,
-            f"Дашборд {DASHBOARD} не опубликован или переименован")
+    require(dashboard.get("published") and dashboard["dashboard_title"] == "user29",
+            "Дашборд user29 не опубликован или переименован")
     positions = unpack(dashboard["position_json"])
     require(positions.get("DASHBOARD_VERSION_KEY") == "v2", "Неизвестный формат размещения графиков")
     pending = ["ROOT_ID"]
@@ -498,15 +482,15 @@ def check(api):
         compare(actual, expected, spec)
         emit({"chart": chart["slice_name"], "chart_id": chart["id"],
               "sql_match": True, "data": actual})
-    emit({"dashboard": DASHBOARD, "dashboard_id": dashboard["id"], "charts": 6,
-          "url": api.url + f"/superset/dashboard/{DASHBOARD}/"})
+    emit({"dashboard": "user29", "dashboard_id": dashboard["id"], "charts": 6,
+          "url": api.url + "/superset/dashboard/user29/"})
 
 
 def main():
     require(len(sys.argv) == 2 and sys.argv[1] in {"run", "check"}, "Укажите run или check")
-    api = Superset()
+    api = Superset(create_database=sys.argv[1] == "run")
     lock_key = hashlib.sha256(api.url.encode()).hexdigest()[:16]
-    lock_path = Path(tempfile.gettempdir()) / f"hw7-team29-{lock_key}.lock"
+    lock_path = Path(tempfile.gettempdir()) / f"hw7-user29-{lock_key}.lock"
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
